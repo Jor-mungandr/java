@@ -1,0 +1,90 @@
+server:
+  port: 8081
+  tomcat:
+    threads:
+      max: 200
+      min: 20
+    max-connections: 1000
+    accept-count: 300
+spring:
+  application:
+    name: hmdp
+  datasource:
+    driver-class-name: com.mysql.jdbc.Driver
+    url: jdbc:mysql://192.168.100.128:3306/heima?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8
+    username: root
+    password: 123456
+    hikari:
+      maximum-pool-size: 40
+      minimum-idle: 10
+      idle-timeout: 60000
+      max-lifetime: 1800000
+      connection-timeout: 30000
+
+  redis:
+    host: 192.168.100.128
+    port: 6379
+    password: 1234
+    lettuce:
+      pool:
+        max-active: 64
+        max-idle: 32
+        min-idle: 8
+  rabbitmq:
+    host: 127.0.0.1
+    port: 5672
+    username: hmdianping
+    virtual-host: /hmdianping
+    password: 123456
+    listener:
+      simple:
+        concurrency: 1
+        max-concurrency: 1
+        acknowledge-mode: manual
+        prefetch: 1
+  jackson:
+    default-property-inclusion: non_null # JSON处理时忽略非空字段
+canal:
+  destination: heima
+  server: 192.168.100.128:11111
+mybatis-plus:
+  type-aliases-package: com.hmdp.entity # 别名扫描包
+
+logging:
+  level:
+    com.hmdp: info
+    top.javatool.canal: warn
+    com.zaxxer.hikari: DEBUG
+hmdp:
+  # ===== 压测开关（#8 三级缓存对比），平时保持 true =====
+  # 仅 DB      ：enable-local: false  enable-redis: false
+  # DB + Redis ：enable-local: false  enable-redis: true
+  # 三级全开    ：enable-local: true   enable-redis: true
+  cache:
+    enable-local: true
+    enable-redis: true
+  # ===== 限流开关（压测用） =====
+  # true  → 生产行为，@RateLimit 正常生效
+  # false → 切面直接放行，不产生任何一个 rate:* key
+  #
+  # 压「非限流场景」时设 false（秒杀全链路、缓存对照、N+1 分析）
+  # 验证限流本身（100 并发原子性）时必须设 true
+  # 改完要重启应用才生效
+  rate-limit:
+    enabled: false
+  jwt:
+    #    # 设置jwt签名加密时使用的秘钥
+    #    admin-secret-key: itcast
+    #    # 设置jwt过期时间
+    #    admin-ttl: 7200000
+    #    # 设置前端传递过来的令牌名称
+    #    admin-token-name: token
+    user-secret-key: ThisIsA32BytesLongSecretKeyForHS256
+    user-ttl: 7200000
+    user-token-name: authorization
+  # 大模型配置（LangChain4j 走 OpenAI 兼容协议，换供应商只需改 base-url 和 model-name）
+  # base-url 必须是 /compatible-mode/v1，写成 /api/v1 会返回错误
+  ai:
+    base-url: https://ws-3q37udgezdi93v76.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+    api-key: sk-ws-H.XHRREIL.r53A.MEQCIFAEU15SYRPg16qAsq05MQ92w9j1IyNWG0dzYPoNUpJNAiB34f3-omGL3JHsVycnkzrxcRD2MGInMI7_rp_MK3hywA
+    model-name: glm-5.3

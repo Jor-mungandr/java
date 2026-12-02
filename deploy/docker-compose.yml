@@ -1,0 +1,57 @@
+# RabbitMQ 本地部署（hmdianping）
+#
+# 用法（在项目根目录执行）：
+#   docker compose -f deploy/docker-compose.yml up -d
+#   bash deploy/init-rabbitmq.sh
+#   bash deploy/verify-rabbitmq.sh
+#
+# 与你现有容器共存的方式见 docs/rabbitmq-恢复.md：如果容器已经跑起来了，
+# 只需要执行 init 脚本，本文件留作"下次重装"的模板。
+
+services:
+  rabbitmq:
+    # 3.13 是当前维护中的稳定线，management 插件内置（不用单独装）
+    # 想和旧环境完全一致可以锁 3.12；两者对当前代码都无差异
+    image: rabbitmq:3.13-management
+    container_name: hmdp-rabbitmq
+    hostname: hmdp-rabbitmq          # 固定 hostname，否则节点名为随机容器 id，重启后数据对不上
+    restart: unless-stopped
+
+    ports:
+      - "5672:5672"      # AMQP，应用连这个
+      - "15672:15672"    # 管理台，浏览器开 http://localhost:15672
+
+    environment:
+      # 默认用户直接建成 hmdianping，省掉第一次用 guest 登录的步骤。
+      # 注意：guest 默认只能从 localhost 连，宿主机走端口映射过来不是 localhost，
+      #       所以一定要有专用用户，否则应用报 ACCESS_REFUSED。
+      RABBITMQ_DEFAULT_USER: hmdianping
+      RABBITMQ_DEFAULT_PASS: "123456"
+      RABBITMQ_DEFAULT_VHOST: /hmdianping
+
+    volumes:
+      # 命名卷：删容器不丢数据，只有显式 docker volume rm 才会清掉
+      - hmdp-rabbitmq-data:/var/lib/rabbitmq
+      # 配置文件挂载（可选，见下方 rabbitmq.conf 说明）
+      - ./rabbitmq.conf:/etc/rabbitmq/conf.d/90-hmdp.conf:ro
+
+    healthcheck:
+      # 容器起来不等于 AMQP 端口可用，用 rabbitmq-diagnostics 判断真实就绪
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+    # 压测时队列会堆积大量消息，默认 256MB 内存水位可能触发流控（blocking）。
+    # 下面放开到 2G，避免压测中 publisher 被 broker 阻塞导致 QPS 曲线失真。
+    # 若机器内存紧张（本项目是 16G，还在跑 IDEA + 后端 + JMeter），
+    # 保持注释即可，并在压测文档里记录"可能触发流控"这个变量。
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 2G
+
+volumes:
+  hmdp-rabbitmq-data:
+    name: hmdp-rabbitmq-data
