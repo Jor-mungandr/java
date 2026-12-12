@@ -11,6 +11,11 @@ public class RedisConstants {
     public static final Long CACHE_SHOP_TTL = 30L;
     public static final String CACHE_SHOP_KEY = "cache:shop:";
 
+    /** 商户 ID 布隆过滤器（Redisson RBloomFilter 的 key） */
+    public static final String BLOOM_SHOP_FILTER = "bloom:shop";
+    public static final long BLOOM_SHOP_EXPECTED_INSERTIONS = 10_000L;
+    public static final double BLOOM_SHOP_FALSE_PROBABILITY = 0.01;
+
     public static final String CACHE_SHOP_TYPE_KEY = "cache:shop:type";
     public static final Long CACHE_SHOP_TYPE_TTL = 30L;
 

@@ -1,0 +1,226 @@
+<title>惠邻生活（hm-dianping）项目复盘 · 面试速查</title>
+
+<h1 seq="auto">一页速览：30 秒讲清这个项目</h1>
+
+<p>本项目是一个本地生活点评平台的后端系统，基础框架来自开源课程，我在此基础上完成了缓存架构、秒杀并发控制、MQ 可靠性、限流、二级分类和智能客服等二次改造。面试时建议先给出定位与价值，再按下面的问题线索展开，不要从目录结构讲起。</p>
+
+<callout background-color="light-blue" border-color="blue">
+<p><b>开场话术</b>：这是一个本地生活优惠券秒杀场景的后端项目。我把课程基线改造成了一个可压测、可观测的系统：商户详情接口通过 Caffeine 加 Redis 加数据库三级缓存，压测 QPS 从 4,155 提升到 41,051，约 9.88 倍；秒杀链路用 Lua 保证库存与一人一单的原子性，再用 RabbitMQ 异步落库，配合幂等、延迟重投和死信队列保证消息可靠；另外做了滑动窗口限流和基于 LangChain4j 的智能客服。我负责的是缓存一致性、并发控制和可靠性这部分的方案设计与实现。</p>
+</callout>
+
+<table>
+<colgroup><col width="130"/><col width="690"/></colgroup>
+<thead><tr><th background-color="light-gray"><p>维度</p></th><th background-color="light-gray"><p>内容与口径</p></th></tr></thead>
+<tbody>
+<tr><td><p><b>项目定位</b></p></td><td><p>本地生活点评平台后端，核心是商户查询、优惠券秒杀、社交互动与智能客服；用于面试时展示高并发与分布式一致性处理能力。</p></td></tr>
+<tr><td><p><b>我的角色</b></p></td><td><p>在课程基线之上独立做二次改造：三级缓存与 Canal 同步、Lua 秒杀与 MQ 可靠性、滑动窗口限流、支付与超时关单竞态修复、库存回补自愈、二级分类、Agent 客服。</p></td></tr>
+<tr><td><p><b>技术栈</b></p></td><td><p>Spring Boot 2.3.12、JDK 17 运行（编译目标 1.8）、MyBatis-Plus 3.4.3、MySQL、Redis（Lettuce 6.1.6）、Redisson 3.13.6、RabbitMQ、Canal 1.1.7、Caffeine 2.9.2、JWT 0.11.2、LangChain4j 0.35.0。</p></td></tr>
+<tr><td><p><b>最硬的数据</b></p></td><td><p>商户详情接口 60 并发压测：仅数据库 4,155 QPS，加 Redis 15,895 QPS，三级缓存全开 41,051 QPS；P99 分别为 34ms、6ms、9ms。</p></td></tr>
+<tr><td><p><b>其他可核结果</b></p></td><td><p>Canal 同步延迟上界小于 10ms；5 并发支付仅 1 次成功；100 并发限流计数精确等于阈值。</p></td></tr>
+</tbody>
+</table>
+
+<h1 seq="auto">业务全景与核心链路</h1>
+
+<p>先把业务模块和代码入口对上号，面试官问到某个功能时可以直接报出实现位置。</p>
+
+<table>
+<colgroup><col width="150"/><col width="330"/><col width="340"/></colgroup>
+<thead><tr><th background-color="light-gray"><p>模块</p></th><th background-color="light-gray"><p>入口</p></th><th background-color="light-gray"><p>实现要点</p></th></tr></thead>
+<tbody>
+<tr><td><p>短信登录与会话</p></td><td><p>UserController：/user/code、/user/login、/logout、/me、/sign</p></td><td><p>Redis 存验证码与登录态，JWT 加 Redis Hash 双因子校验，拦截器刷新 TTL，ThreadLocal 传递用户。</p></td></tr>
+<tr><td><p>商户查询</p></td><td><p>ShopController：/{id}、/of/type、/of/name</p></td><td><p>三级缓存读路径，GEO 按分类分桶，分类支持二级目录，Canal 做缓存旁路同步。</p></td></tr>
+<tr><td><p>优惠券与秒杀</p></td><td><p>VoucherController、VoucherOrderController</p></td><td><p>Lua 原子扣库存与一人一单，MQ 异步落库，支付与超时关单用 CAS，取消后回补库存。</p></td></tr>
+<tr><td><p>社交互动</p></td><td><p>FollowController、BlogController</p></td><td><p>关注与共同关注用 Set 交集，点赞用 ZSet（score 为时间戳）支撑 Top5，feed 用 ZSet 加滚动分页游标。</p></td></tr>
+<tr><td><p>智能客服</p></td><td><p>ChatController</p></td><td><p>LangChain4j 0.35.0，5 个只读工具，Redis 持久化会话记忆，userId 从 ThreadLocal 取以防越权。</p></td></tr>
+</tbody>
+</table>
+
+<h2 seq="auto">秒杀端到端链路</h2>
+
+<p>这张图是整套系统最值得画在白板上的部分：请求侧只做原子预占和发消息，落库与支付在消费侧完成。</p>
+
+<whiteboard type="mermaid">
+flowchart TD
+    A["客户端 POST /voucher-order/seckill/{id}"] --> B["@RateLimit 三维度滑动窗口<br/>USER / IP / GLOBAL"]
+    B -->|超限| B1["返回限流提示"]
+    B -->|通过| C["RedisIdWorker 生成趋势递增订单号"]
+    C --> D["seckill.lua 原子执行<br/>查库存 / 一人一单 / DECR / SADD"]
+    D -->|库存不足或重复| D1["返回业务错误码"]
+    D -->|成功| E["发送 RabbitMQ 消息<br/>立即返回 orderId"]
+    E --> F["消费者：取消标记与幂等校验"]
+    F -->|重复订单| G["DuplicateKeyException 视为幂等成功 ACK"]
+    F -->|已取消| H["写 cancelled 标记后 ACK"]
+    F -->|正常| I["DB 条件扣库存并插入订单"]
+    I -->|失败| J["ACK 后延迟重投<br/>3 次后进死信队列"]
+    I -->|成功| K["订单状态：未支付"]
+    K --> L["支付 payOrder<br/>CAS status 1 改 2"]
+    K --> M["定时任务每 60 秒扫描<br/>超时 15 分钟未支付关单"]
+    M --> N["CAS 物理删除订单<br/>SREM 释放标记并回补库存"]
+</whiteboard>
+
+<h1 seq="auto">高频技术点深挖</h1>
+
+<p>每个技术点按“问题 → 我的方案 → 关键证据 → 可追问点”准备，回答时先说结论，再说权衡。</p>
+
+<h2 seq="auto">三级缓存与缓存一致性</h2>
+
+<p><b>问题</b>：商户详情是典型热点读场景，单靠数据库扛不住高并发；同时要避免缓存穿透、击穿和雪崩，并处理数据库更新后的缓存一致性。</p>
+
+<p><b>方案</b>：读路径为 Caffeine 本地缓存 → Redis → MySQL，命中后回填上游；<b>穿透</b>用缓存空字符串加 2 分钟短 TTL 解决；<b>击穿</b>代码里保留了互斥锁和逻辑过期两套实现，但当前主链路只走了穿透方案，面试要如实说明“已实现未启用”；<b>雪崩</b>目前是已知隐患，本地缓存固定 120 秒且启动预热时全量同时写入，建议加随机抖动。写路径先更新数据库，再主动删除 Caffeine 与 Redis 的 key，同时用 Canal 监听 binlog 做旁路同步，覆盖其他节点更新数据库的场景。</p>
+
+<p><b>证据</b>：ShopServiceImpl 第 88 至 120 行是三级缓存读路径，第 287 至 302 行是主动清缓存；CacheClient 第 39 至 74 行是空值防穿透；ShopHandler 第 26 至 67 行是 Canal 监听；压测数据见 perf/结果记录.md。</p>
+
+<p><b>可追问</b>：为什么三级缓存 QPS 提升 9.88 倍但 P99 从 6ms 变成 9ms？口径是吞吐提升 2.6 倍后长尾被推高，本地缓存的收益主要体现在吞吐而非尾延迟。为什么 Canal 不能替代主动删缓存？因为异步延迟会让本机短时间读到旧值。</p>
+
+<h2 seq="auto">秒杀防超卖与一人一单</h2>
+
+<p><b>问题</b>：高并发下“查库存 → 扣库存 → 标记用户”拆成多条 Redis 命令会产生竞态，导致超卖或同一用户重复下单。</p>
+
+<p><b>方案</b>：用 Lua 脚本把库存判断、库存扣减、一人一单标记封装成一次原子执行，脚本返回 1 表示库存不足、2 表示重复下单、0 表示成功。一人一单有三层防线：Lua 的 SISMEMBER 加 SADD、MQ 消费时按 user_id 与 voucher_id 查库、数据库唯一索引兜底。数据库扣库存还带 stock 大于 0 的条件，防止消息延迟期间库存被其他路径消耗。订单号由 RedisIdWorker 用“时间戳左移 32 位按位或自增序号”生成，趋势递增且不含数据库自增 ID。</p>
+
+<p><b>证据</b>：mapper/seckill.lua 第 8 至 37 行；VoucherOrderServiceImpl 第 514 至 546 行执行脚本并发消息；第 210 至 228 行消费侧幂等与条件扣库存；db/mq-reliability.sql 第 30 至 31 行唯一索引。</p>
+
+<p><b>可追问</b>：为什么不用 Redisson 分布式锁？项目里保留了 SimpleRedisLock 和 Redisson 的历史实现，但当前主链路的一致性由 Lua 原子性、数据库 CAS 和唯一索引共同保证，少了锁的开销与续期问题。支付和超时关单竞态怎么处理？靠 InnoDB 行锁串行化加状态 CAS；这一条属于代码推理，竞态测试存档并未实际执行，不要说成实测结论。</p>
+
+<h2 seq="auto">MQ 异步落库与可靠性</h2>
+
+<p><b>问题</b>：秒杀受理和数据库落库能力差一个数量级，直接同步写库会拖垮接口；但异步化又带来消息丢失、重复消费和失败重试的问题。</p>
+
+<p><b>方案</b>：拓扑为 DirectExchange hmdianping.direct → 秒杀队列（配置死信交换机）→ 死信队列。消费端手动 ACK，prefetch 设为 1。成功则 ACK；DuplicateKeyException 视为幂等成功也 ACK；其他异常先 ACK 当前消息，再由独立线程 sleep 后重投，延迟为 n 乘 2 秒，最多 3 次，最终进死信队列。库存不足改为抛异常，避免静默 return 导致消息被 ACK 后用户拿着 orderId 查不到订单。取消订单用 seckill:cancelled 标记且放在幂等判断之前，防止延迟消息“复活”订单。</p>
+
+<p><b>证据</b>：RabbitMQConfig 第 48 至 89 行拓扑，第 109 至 156 行反序列化兼容与三路分支，第 163 至 203 行延迟重投；VoucherOrderServiceImpl 第 196 至 243 行消费逻辑。</p>
+
+<p><b>可追问</b>：已知短板是什么？生产端没有 publisher confirms，无法保证消息一定发出；应用内重投用同步 sleep，进程重启会丢待重试消息；消费端单线程，吞吐有限。这三点主动说出来比被问出来更好。</p>
+
+<h2 seq="auto">登录态设计与拦截器链</h2>
+
+<p><b>问题</b>：既要无状态地传递身份，又要支持服务端主动踢人和防止旧 token 在重新登录后继续可用。</p>
+
+<p><b>方案</b>：JWT 负责不可篡改地携带 userId，Redis Hash 存用户信息和当前 jwttoken 并设置长 TTL。RefreshTokenInterceptor 先解析 JWT，再比对 Redis 中的 jwttoken 与请求头是否一致，一致才写入 ThreadLocal 并刷新 TTL；LoginInterceptor 在白名单外检查用户是否存在，未登录返回 401。请求结束后清空 ThreadLocal，避免内存泄漏。JWT 格式非三段时直接短路，解析异常一律当作未登录处理。</p>
+
+<p><b>证据</b>：UserServiceImpl 第 62 至 135 行；RefreshTokenInterceptor 第 30 至 77 行；LoginInterceptor 第 21 至 31 行；MvcConfig 第 19 至 34 行。</p>
+
+<h2 seq="auto">滑动窗口限流与两阶段 Lua</h2>
+
+<p><b>问题</b>：秒杀和聊天接口需要按用户、IP、全局三个维度限流，初版逐维度“查+写”导致请求因某个维度被拒时，其他维度配额已经被消耗。</p>
+
+<p><b>方案</b>：自定义 RateLimit 注解加 AOP 切面，按维度拼 Redis key，member 用“时间戳加 UUID”避免同一毫秒请求被 ZSet 去重，IP 从 X-Forwarded-For 或 X-Real-IP 中提取第一段。Lua 分两阶段：第一阶段只清理窗口外数据并检查所有 key，全部通过才在第二阶段统一 ZADD 并设置过期时间。当前配置里限流总开关是关闭状态，演示时需要手动打开。</p>
+
+<p><b>证据</b>：RateLimitAspect 第 66 至 76 行开关，第 124 至 160 行 key 与 member；lua/rate_limit.lua 第 20 至 43 行；VoucherOrderController 第 38 至 44 行配置 limit=50、window=120 秒。</p>
+
+<p><b>可追问</b>：全局维度也用滑动窗口，ZSet 会随请求量无限增长，更适合改成令牌桶；X-Forwarded-For 可伪造，生产环境需要由 nginx 覆盖；秒杀 50 次每 120 秒的全局阈值偏低，仅适合压测环境。</p>
+
+<h2 seq="auto">社交关系、feed 流与点赞</h2>
+
+<p><b>方案</b>：关注和共同关注用 Set 的 SADD、SREM、SINTER；发笔记时查粉丝列表，往每个粉丝的 feed ZSet 写 blogId，score 为时间戳；拉取时用 reverseRangeByScoreWithScores 加 offset 做滚动分页，把最小时间和相同时间戳个数作为下一页游标。点赞用 ZSet 而不是 Set，因为 score 存时间戳可以支撑“最近点赞 Top5”，榜单查询后再用 ORDER BY FIELD 保持 Redis 返回的顺序。</p>
+
+<p><b>证据</b>：FollowServiceImpl 第 39 至 98 行；BlogServiceImpl 第 86 至 152 行点赞与 Top5，第 154 至 228 行 feed 推送与滚动分页。</p>
+
+<p><b>澄清</b>：项目里没有“收藏”功能，也没有做 BigKey 拆分；点赞按 blogId 每个笔记一个 key，天然避免单 key 过大。面试不要说成设计了 BigKey 拆分方案。</p>
+
+<h2 seq="auto">LangChain4j 智能客服</h2>
+
+<p><b>方案</b>：用 OpenAiChatModel 加 AiServices 装配，按 userId 隔离会话记忆，最多保留 10 条消息，并用 Redis 持久化、TTL 30 分钟。SystemPrompt 要求先调用工具、不许编造、交易类统一引导话术、输出控制在 150 字内。提供 5 个只读工具：商户详情、按分类查询、按名称搜索、附近商户（走 GEO）、查询优惠券。代码层不注册交易工具，Prompt 层再加一道约束，userId 从 ThreadLocal 取而不让前端传。</p>
+
+<p><b>踩坑</b>：LangChain4j 0.35.0 对非 String 参数绑定不稳健且异常 message 为 null，所以工具参数统一用 String 手动解析；工具返回空串会触发 ensureNotBlank 异常，统一用 finish 方法收口保证非空。版本锁定 0.35.0 是因为 0.36 以上要求 JDK 17，同时在 pom 里覆盖 jackson、okhttp、kotlin 版本解决 Spring Boot 2.3 依赖管理降级导致的调用崩溃。</p>
+
+<h1 seq="auto">量化结果与压测口径</h1>
+
+<table>
+<colgroup><col width="180"/><col width="120"/><col width="120"/><col width="120"/><col width="240"/></colgroup>
+<thead><tr><th background-color="light-gray"><p>分组</p></th><th background-color="light-gray"><p>QPS</p></th><th background-color="light-gray"><p>平均</p></th><th background-color="light-gray"><p>P99</p></th><th background-color="light-gray"><p>说明</p></th></tr></thead>
+<tbody>
+<tr><td><p>仅数据库</p></td><td><p>4,155</p></td><td><p>13ms</p></td><td><p>34ms</p></td><td><p>瓶颈是当时 Hikari 连接池 10 个连接排队，而非 SQL 本身。</p></td></tr>
+<tr><td><p>数据库加 Redis</p></td><td><p>15,895</p></td><td><p>3ms</p></td><td><p>6ms</p></td><td><p>相对基线提升 3.83 倍。</p></td></tr>
+<tr><td><p>三级缓存全开</p></td><td><p>41,051</p></td><td><p>1ms</p></td><td><p>9ms</p></td><td><p>相对基线提升 9.88 倍，本地缓存再贡献 2.58 倍。</p></td></tr>
+</tbody>
+</table>
+
+<p><b>测试条件</b>：JMeter 60 线程、Ramp-Up 10 秒、持续 60 秒、直连 8081、GET /shop/{id} 且 id 在 1 至 14 间随机。用 Little's Law 校验：60 除以 0.013 约等于 4,615 QPS，与实测 4,155 吻合约 90%。</p>
+
+<p><b>压测踩坑</b>：三级缓存组曾出现 2.93% 虚假错误率，堆栈全在 JMeter 侧。netstat 查到 TIME_WAIT 达 18,097，超过 Windows 默认动态端口 16,384，根因是 Tomcat maxKeepAliveRequests 设为 100。调整动态端口范围后恢复。日志级别从 debug 改为 info，否则每次缓存命中打日志会让磁盘 IO 成为瓶颈。</p>
+
+<p><b>口径边界</b>：这是单机压测、只有 14 条商户数据、热缓存成绩，且没有对穿透、击穿、雪崩做专项压测。9.88 倍只适用于商户详情接口，不能套到秒杀接口；秒杀受理侧是几百 QPS 量级，消费侧单线程落库，与受理侧差一个数量级。</p>
+
+<h1 seq="auto">踩坑与修复清单</h1>
+
+<p>这些是面试里最能体现“真的做过”的部分，按“现象 → 根因 → 修复”准备。</p>
+
+<table>
+<colgroup><col width="250"/><col width="250"/><col width="280"/></colgroup>
+<thead><tr><th background-color="light-gray"><p>现象</p></th><th background-color="light-gray"><p>根因</p></th><th background-color="light-gray"><p>修复</p></th></tr></thead>
+<tbody>
+<tr><td><p>刚下的订单被秒关</p></td><td><p>容器 MySQL 用 UTC，应用用 UTC+8，时间比较不一致。</p></td><td><p>时间比较全部交给 MySQL 的 DATE_SUB 加 NOW，create_time 用数据库默认值。</p></td></tr>
+<tr><td><p>取消后用户永久无法重抢</p></td><td><p>唯一索引被占位，Set 里的购买标记没有清除。</p></td><td><p>把改状态为已取消改成物理删除，同时 SREM 释放标记并写取消标记。</p></td></tr>
+<tr><td><p>延迟消息“复活”已取消订单</p></td><td><p>MQ 重试消息到达时订单记录已被删除。</p></td><td><p>seckill:cancelled 标记 TTL 10 分钟，且判断放在业务幂等之前。</p></td></tr>
+<tr><td><p>静默少卖</p></td><td><p>回补库存用 INCR，key 不存在时凭空造出库存等于 1。</p></td><td><p>数据库先加 1，再取最新库存交给 Lua；key 不存在则用数据库值 SET 重建并返回 -1。</p></td></tr>
+<tr><td><p>用户拿到 orderId 却查不到订单</p></td><td><p>库存不足时静默 return，消息被 ACK 丢弃。</p></td><td><p>改为抛异常，走延迟重投和死信。</p></td></tr>
+<tr><td><p>重复订单被重试 3 次</p></td><td><p>DuplicateKeyException 被当作失败。</p></td><td><p>识别为幂等成功直接 ACK。</p></td></tr>
+<tr><td><p>NACK 立即回队打满 CPU</p></td><td><p>requeue 形成死循环。</p></td><td><p>先 ACK 当前消息，独立线程 sleep 后异步重投。</p></td></tr>
+<tr><td><p>秒杀接口整体报 500</p></td><td><p>Redis 库存 key 未预热，Lua 中 tonumber(nil) 报错。</p></td><td><p>启动时预热库存 key，并保留手动预热接口。</p></td></tr>
+<tr><td><p>分类图标错乱</p></td><td><p>加了二级分类后前端拿到全部分类。</p></td><td><p>queryTypeList 只返回 parent_id 为 0 的一级分类。</p></td></tr>
+</tbody>
+</table>
+
+<h1 seq="auto">贡献边界与真实性提示</h1>
+
+<callout background-color="light-yellow" border-color="yellow">
+<p><b>必须区分清楚</b>：基础框架来自开源课程项目，以下是我做的增量改造——三级缓存开关与压测、Canal 旁路同步、Lua 秒杀与 MQ 三层可靠性、滑动窗口两阶段限流、支付与关单 CAS、取消重抢改造、库存自愈、二级分类、LangChain4j 客服。不要把课程原版的功能说成自己从零设计。</p>
+</callout>
+
+<ul>
+<li><b>不要编造</b>：收藏功能、BigKey 拆分、击穿专项压测、支付关单竞态实测、publisher confirms、生产端 confirm 机制——代码里都没有。</li>
+<li><b>状态要如实说</b>：当前配置限流开关是 false；击穿的两套实现保留但未在主链路启用；Redisson 锁被注释保留，主链路没有使用。</li>
+<li><b>配置要脱敏</b>：application.yaml 中明文存放了大模型 API Key，演示和截图时务必遮住，不要外泄。</li>
+<li><b>版本表述</b>：Spring Boot 2.3.12 已 EOL，编译目标 1.8 但实际运行 JDK 17，面试被问到要承认这是技术债。</li>
+</ul>
+
+<h1 seq="auto">已知不足与下一步</h1>
+
+<ol>
+<li>Caffeine 固定 120 秒 TTL 且预热时全量同时写入，存在雪崩风险；下一步加 100 至 140 秒随机抖动。</li>
+<li>全局维度限流用滑动窗口，ZSet 随请求量无限增长；下一步改为令牌桶。</li>
+<li>MQ 生产端没有 publisher confirms，无法保证消息一定发出。</li>
+<li>应用内重投用同步 sleep，进程重启会丢待重试消息；下一步改用延迟队列或定时任务扫表。</li>
+<li>压测是单机、14 条数据、热缓存，缺少穿透、击穿、雪崩的专项验证。</li>
+<li>X-Forwarded-For 可伪造，需要由 nginx 覆盖；Spring Boot 2.3 已停止维护，升级到 3.x 是长期方向。</li>
+</ol>
+
+<h1 seq="auto">面试高频问答速答</h1>
+
+<table>
+<colgroup><col width="300"/><col width="580"/></colgroup>
+<thead><tr><th background-color="light-gray"><p>问题</p></th><th background-color="light-gray"><p>回答要点</p></th></tr></thead>
+<tbody>
+<tr><td><p>项目难点是什么？</p></td><td><p>秒杀的一致性。库存预占、一人一单、异步落库、支付与关单竞态、取消后重抢、库存回补是一条完整链条，任何一环处理不好都会超卖或少卖。</p></td></tr>
+<tr><td><p>为什么用 Lua 而不用分布式锁？</p></td><td><p>Lua 在 Redis 单线程中原子执行，天然避免多命令竞态，且没有锁续期和死锁问题；数据库侧再用 CAS 和唯一索引兜底。</p></td></tr>
+<tr><td><p>缓存穿透、击穿、雪崩分别怎么解决？</p></td><td><p>穿透用空值加短 TTL；击穿代码里有互斥锁和逻辑过期但当前未启用，如实说明；雪崩是已知隐患，建议随机 TTL 抖动。</p></td></tr>
+<tr><td><p>三级缓存为什么快？</p></td><td><p>本地缓存消除网络往返和序列化，Redis 承担跨进程共享与热点吸收，数据库只处理回源；收益主要在吞吐，P99 会因吞吐提升而略升。</p></td></tr>
+<tr><td><p>MQ 怎么保证不丢消息？</p></td><td><p>消费端手动 ACK、幂等、延迟重投、死信队列；但生产端没有 confirms，这是明确短板。</p></td></tr>
+<tr><td><p>登录态为什么 JWT 加 Redis？</p></td><td><p>JWT 无状态携带身份，Redis 支持主动踢人和旧 token 失效；两个拦截器分工，RefreshToken 负责校验和续期，LoginInterceptor 负责授权。</p></td></tr>
+<tr><td><p>点赞为什么用 ZSet？</p></td><td><p>score 存时间戳，既能判断点赞状态，又能直接取最近点赞 Top5；按 blogId 分 key，避免单 key 过大。</p></td></tr>
+<tr><td><p>结果怎么验证？</p></td><td><p>JMeter 压测 QPS 提升 9.88 倍；Canal 延迟上界小于 10ms；5 并发支付仅 1 次成功；100 并发限流计数精确等于阈值。每个数据都要带口径。</p></td></tr>
+</tbody>
+</table>
+
+<h1 seq="auto">演示与复现路径</h1>
+
+<ol>
+<li>虚拟机启动 MySQL、Redis、Canal；Canal 必须早于后端启动，否则后端一直重连。</li>
+<li>本机启动 RabbitMQ：执行 deploy/docker-compose.yml，再跑 init-rabbitmq.sh 与 verify-rabbitmq.sh。</li>
+<li>本机启动 nginx（8080），后端运行 HmDianPingApplication（8081）。</li>
+<li>启动日志应依次看到 LangChain4j 初始化、缓存模式、商户与券缓存预热、GEO 导入、秒杀库存同步；其中“秒杀库存同步完成”最关键，缺失会导致秒杀接口 500。</li>
+<li>访问地址：前端 http://localhost:8080，后端直连 http://localhost:8081，RabbitMQ 管理台 http://localhost:15672。</li>
+</ol>
+
+<h1 seq="auto">关键文件索引</h1>
+
+<ul>
+<li>缓存读路径与一致性：src/main/java/com/hmdp/service/impl/ShopServiceImpl.java、src/main/java/com/hmdp/utils/CacheClient.java、src/main/java/com/hmdp/cache/handler/ShopHandler.java。</li>
+<li>秒杀与订单：src/main/java/com/hmdp/service/impl/VoucherOrderServiceImpl.java、src/main/resources/mapper/seckill.lua、src/main/resources/lua/restore_stock.lua。</li>
+<li>MQ 配置：src/main/java/com/hmdp/config/RabbitMQConfig.java。</li>
+<li>限流：src/main/java/com/hmdp/aspect/RateLimitAspect.java、src/main/resources/lua/rate_limit.lua。</li>
+<li>登录拦截器：src/main/java/com/hmdp/utils/RefreshTokenInterceptor.java、LoginInterceptor.java、MvcConfig.java。</li>
+<li>压测与复盘素材：perf/结果记录.md、docs/项目复习手册.md、docs/面试问答准备.md、docs/简历项目描述.md。</li>
+</ul>

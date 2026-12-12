@@ -1,0 +1,12 @@
+<fragment>
+<h3>26.客服 Agent 的 Function Calling 函数定义</h3>
+<p><b>问题</b>：我们的 agent 客服助手里面 function calling 定义了哪些具体函数？</p>
+<p><b>整体机制</b>：用 LangChain4j 的 AiServices 声明式接口 CustomerServiceAssistant，在 LangChain4jConfig 里通过 .tools(shopTools) 注册工具集。框架自动完成闭环：拼 system prompt + 工具清单 → 发请求给大模型 → 模型返回 tool_call（调哪个函数、什么参数）→ 框架反射执行 Java 方法 → 结果作为 ToolExecutionResultMessage 回灌 → 再请求模型生成最终答案。只需写接口和带 @Tool 注解的方法，不用手写解析。chat() 用 @MemoryId Long userId 按用户隔离 ChatMemory（存 Redis），避免串话。</p>
+<p><b>5 个具体函数（全在 ShopTools）</b>：<b>① getShopInfo</b> 查某家店铺详情（名称/区域/地址/人均/评分/销量/营业时间），参数 shopName（店名关键词）、shopId（仅用户报数字 ID 时用）；<b>② queryShopsByType</b> 按类型查列表，支持一级（美食/KTV）和二级（火锅/烧烤）分类、评分降序，参数 typeName、limit（默认5最大10）；<b>③ searchShopsByName</b> 按关键词搜多家店、评分排序，参数 keyword、limit；<b>④ getNearbyShops</b> 按经纬度查附近店铺、走 Redis GEO、按距离从近到远，参数 longitude、latitude、radius（默认3000米）；<b>⑤ queryVoucherOfShop</b> 查店铺优惠券（标题/面值/售价/折扣率/库存/使用规则），参数 shopId。</p>
+<p><b>设计点① 全是只读、不暴露交易类工具</b>：抢券/下单/支付一律不暴露给模型，system prompt 要求遇到这类需求统一回复「点击优惠券页面的立即抢购按钮，我可以帮您查看券的详情和库存」——这是安全边界，防止 AI 误操作资金/库存。</p>
+<p><b>设计点② 参数一律 String</b>：LangChain4j 0.35.0 对 Integer/double 参数绑定不稳健，模型传 "5" 或省略参数可能在反射调用前失败，所以内部用 parseLong/parseInt/parseDouble 手动转换并给默认值。</p>
+<p><b>设计点③ 返回值绝不能为空</b>：LangChain4j 构造结果消息时 ensureNotBlank，返回空串或 null 会抛 IllegalArgumentException: text cannot be null or blank。所有方法经 finish() 收口保证非空；异常经 fail() 转成自然语言文本，绝不抛给框架（NPE 的 message 为 null 会引发二次异常掩盖真实原因）。</p>
+<p><b>设计点④ 折扣率后端算好</b>：模型算术不可靠，券的「相当于 X 折」「可省 X 元」全部后端算好再返回；查不到返回提示文字而非 null，既防编造又给引导（如分类下没店提示父分类还有）。</p>
+<p><b>设计点⑤ @Tool 描述写极详细</b>：明确「做什么/返回什么/什么时候调」，还强调「用户说的是店名不是 ID，别向用户索要 ID」——提示词工程嵌在工具描述里，提升模型选对工具的准确率。</p>
+<p><b>一句话总结</b>：5 个只读查询工具覆盖「查店、按类查、按名搜、查附近、查券」，框架负责调用闭环，靠只读边界 + String 参数 + 非空收口 + 后端计算保证稳定可靠。</p>
+</fragment>

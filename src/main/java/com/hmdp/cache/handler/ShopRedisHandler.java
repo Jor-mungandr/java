@@ -5,6 +5,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.hmdp.entity.Shop;
 import com.hmdp.service.IShopService;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RBloomFilter;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -38,6 +39,9 @@ public class ShopRedisHandler implements InitializingBean {
     @Resource
     private Cache<String, Object> localCacheManager;
 
+    @Resource
+    private RBloomFilter<Long> shopBloomFilter;
+
     /**
      * 启动预热：把全部商户加载进 Caffeine + Redis。
      * 适用于商户数量较小的场景（黑马点评 tb_shop 只有几十条）。
@@ -56,8 +60,10 @@ public class ShopRedisHandler implements InitializingBean {
                 localCacheManager.put(key, shop);
                 stringRedisTemplate.opsForValue()
                         .set(key, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+                shopBloomFilter.add(shop.getId());
             }
             log.info("[预热] 完成，共加载 {} 条商户缓存", shopList.size());
+            log.info("[预热] 布隆过滤器写入 {} 个商户 ID", shopList.size());
 
             // 同步导入 GEO 数据
             // queryShopByType 在带经纬度时会走 GEO 查询，若 Redis 里没有 shop:geo:*，
@@ -109,6 +115,8 @@ public class ShopRedisHandler implements InitializingBean {
         String key = CACHE_SHOP_KEY + shop.getId();
         stringRedisTemplate.opsForValue()
                 .set(key, JSONUtil.toJsonStr(shop), CACHE_SHOP_TTL, TimeUnit.MINUTES);
+        // Canal 捕获到新增/更新商户时，同步写入布隆过滤器
+        shopBloomFilter.add(shop.getId());
     }
 
     /** 删除 Redis 缓存 */

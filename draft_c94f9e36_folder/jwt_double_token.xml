@@ -1,0 +1,7 @@
+<h3>21.JWT 双 Token 与黑名单注销</h3>
+<p>问题：JWT 令牌怎么生成、怎么刷新、怎么注销？按 refresh 加新 token 的思路，注销用黑名单。</p>
+<p><b>说明</b>：以下是标准改进方案；项目现状是单 token 加 Redis Hash 比对，没有 refresh 轮换和黑名单。</p>
+<p><span background-color="light-yellow"><b>生成·双 Token</b>：登录成功后签发两个 token。Access Token 短有效期（项目当前 user-ttl=7200000，即 2 小时），用 JwtUtil.createJWT 以 HS256 签名、claims 放 userId，用于每次业务接口认证；Refresh Token 长有效期（7 到 30 天），可以是随机串或带 type=refresh 的 JWT，只用于换新 token、不带进业务接口，存 Redis 的 login:refresh:{userId}。短 access 缩小被盗窗口，长 refresh 维持长期登录态。</span></p>
+<p><span background-color="light-yellow"><b>刷新·用 refresh 换新的 access</b>：access 过期后前端拿 refresh 调刷新接口——先校验 refresh 的签名和过期时间，再查 Redis 里 login:refresh:{userId} 的值是否和它一致，一致才说明没被注销、没被顶掉；通过后签发新的 access token，并轮换 refresh（旧的作废、生成新的返回），防止 refresh 长期泄露后被一直用；refresh 也过期就只能重新登录。拦截器侧，RefreshTokenInterceptor 解析 access 成功就存 UserHolder，解析失败不再简单当未登录，而是让前端走刷新流程或返回明确 401。</span></p>
+<p><span background-color="light-yellow"><b>注销·黑名单</b>：JWT 无状态、签出去不能直接作废。注销时从 token 解析出 jti（没有就把整个 token 当 key）和 exp，写 Redis 黑名单 blacklist:{jti} 值为 1，TTL 设为 token 的剩余有效期（exp 减当前时间），到期自动删除、避免黑名单无限膨胀；拦截器校验 access 时先查黑名单，命中直接 401。同时必须删除 Redis 里的 refresh token，否则别人还能用 refresh 换出新的 access，就是假注销；前端清除本地两个 token。</span></p>
+<p><b>一句话总结</b>：双 token 用短 access 控风险、长 refresh 保体验；注销拉黑 access 加删 refresh 才是真失效。</p>

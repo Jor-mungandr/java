@@ -6,6 +6,7 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.hmdp.entity.Shop;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RBloomFilter;
 import org.springframework.cglib.core.internal.Function;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
@@ -72,6 +73,20 @@ public class CacheClient {
         //7.返回
         return r;
     }
+
+    /**
+     * 带布隆过滤器拦截的查询：先挡掉「一定不存在」的 id。
+     * 小概率误判的 id 仍走原来的空值缓存兜底。
+     */
+    public <R, ID> R queryWithBloomFilter(
+            String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback,
+            RBloomFilter<ID> bloomFilter, Long time, TimeUnit unit) {
+        if (id != null && !bloomFilter.contains(id)) {
+            return null; // 一定不存在：不打 Redis，更不打 DB
+        }
+        return queryWithPassThrough(keyPrefix, id, type, dbFallback, time, unit);
+    }
+
     private static final ExecutorService CACHE_REBUILD_EXECUTOR = Executors.newFixedThreadPool(10);
 
     public <R,ID> R queryWithLogicalExpire(String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallbcak, Long time, TimeUnit unit){

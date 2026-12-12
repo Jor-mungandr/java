@@ -24,6 +24,7 @@ import org.springframework.data.geo.Distance;
 import org.springframework.data.geo.GeoResult;
 import org.springframework.data.geo.GeoResults;
 import org.springframework.data.redis.connection.RedisGeoCommands;
+import org.redisson.api.RBloomFilter;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.beans.factory.annotation.Value;
@@ -65,6 +66,9 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private Cache<String,Object> caffeineCache;
 
+    @Resource
+    private RBloomFilter<Long> shopBloomFilter;
+
     @Value("${hmdp.cache.enable-local:true}")
     private boolean enableLocal;
 
@@ -101,8 +105,9 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         // 2. 二级分布式缓存 Redis；关掉时直接查库（压测 A 组基线）
         Shop shop;
         if (enableRedis) {
-            shop = cacheClient.queryWithPassThrough(
-                    CACHE_SHOP_KEY, id, Shop.class, this::getById, CACHE_SHOP_TTL, TimeUnit.MINUTES);
+            shop = cacheClient.queryWithBloomFilter(
+                    CACHE_SHOP_KEY, id, Shop.class, this::getById,
+                    shopBloomFilter, CACHE_SHOP_TTL, TimeUnit.MINUTES);
         } else {
             shop = getById(id);
         }
