@@ -1,7 +1,0 @@
-<h3>7.主键与 ID 生成</h3>
-<p>问题：数据库里面主键是怎么做的，哪些使用的自增，哪些使用的雪花算法？</p>
-<p><b>数据库自增（IdType.AUTO）</b>：绝大多数表用自增——用户、商户、商户类型、博客、博客评论、关注、用户信息、优惠券。单机、数据量小，自增简单可靠，且主键单调递增、B+ 树索引顺序写入。</p>
-<p><b>手动赋值（IdType.INPUT）之订单表</b>：tb_voucher_order 的 id 由 Java 侧生成，因为秒杀要拿订单号先发 MQ 再异步落库，自增必须等 insert 后才有 ID，来不及。</p>
-<p><b>手动赋值（IdType.INPUT）之秒杀券表</b>：tb_seckill_voucher 的主键 voucher_id 不是生成的，而是直接复用优惠券的 id，因为它和优惠券是一对一关系（建表语句里 PRIMARY KEY(voucher_id)，无 AUTO_INCREMENT）。</p>
-<p><b>订单号是类雪花，不是标准雪花</b>：项目没有引入 Hutool 或 MyBatis-Plus 的 ASSIGN_ID，而是自研 RedisIdWorker——把「当前秒级时间戳减 2022-01-01」左移 32 位，再或上低位序列号；序列号来自 Redis 的 INCR，key 为 icr:order:yyyy:MM:dd，按天分 key 避免单 key 无限增长。借鉴了雪花的时间戳+序号拼接思想，但没有机器位。</p>
-<p><b>一句话总结</b>：普通表自增，订单表用 Redis INCR 实现的类雪花分布式 ID（因为要先拿 ID 发 MQ），秒杀券表复用券 ID。</p>

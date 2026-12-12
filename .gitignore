@@ -31,3 +31,6 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### 面试复盘草稿（本地中间产物，不入库） ###
+/draft_c94f9e36_folder/

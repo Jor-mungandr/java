@@ -1,1 +1,0 @@
-{"audience":"准备后端面试的求职者本人，兼具模拟面试官视角","reader_task":"面试前快速回忆项目的技术选型、核心实现、量化结果与可深挖问题，并能讲清个人贡献与权衡","genre_contract":"personal-brand","adapter":null,"presentation_mode":"normal","visual_plan":{"reason":"秒杀链路涉及限流、Lua 原子预占、MQ 异步落库、支付与超时关单竞态等多阶段依赖，图比纯文字更便于面试讲述","blocks":[{"type":"whiteboard","min_count":1,"purpose":"展示秒杀从请求受理到落库、支付/关单与异常补偿的端到端链路"}]}}

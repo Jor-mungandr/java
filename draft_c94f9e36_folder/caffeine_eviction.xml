@@ -1,7 +1,0 @@
-<h3>17.Caffeine 淘汰策略</h3>
-<p>问题：Caffeine 的缓存淘汰策略是什么？为什么选择这个策略？</p>
-<p><b>用的是默认 W-TinyLFU</b>：LocalCacheConfiguration 配置了 maximumSize(500)、expireAfterWrite(120s)、initialCapacity(50)、recordStats()，容量上限就是淘汰触发条件，算法是 Caffeine 创建缓存时的默认策略 W-TinyLFU，不用手动指定。</p>
-<p><b>原理</b>：缓存分两块——1% 的 Window 区用 LRU 承接突发访问，99% 的 Main 区用 SLRU 存主体。数据从 Window 晋升 Main 时要过一道频率门卫：用 Count-Min Sketch 估算访问频率，比即将被淘汰的「受害者」频率高才准进，挡掉一次性冷数据；计数器定期减半衰减，让旧热点退场、新热点能进来。</p>
-<p><b>为什么选它</b>：纯 LRU 怕突发扫描把热点挤出去，纯 LFU 会热点僵化、新数据进不来还占内存。W-TinyLFU 用 Window 区防污染、频率门卫保热点、衰减机制适应热点漂移，命中率比 LRU 高得多，空间开销还小，所以是 Caffeine 的默认策略。</p>
-<p><b>项目实情</b>：我们只有十几条商户，500 条上限根本装不满，容量淘汰实际几乎不触发，真正起作用的是 120 秒的 TTL 过期。</p>
-<p><b>一句话总结</b>：W-TinyLFU 是小窗 LRU 加频率门卫加时间衰减，兼顾突发保护和热点准确率，命中率优于纯 LRU/LFU；我们规模小，实际靠 TTL 淘汰。</p>

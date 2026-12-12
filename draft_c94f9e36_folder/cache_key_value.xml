@@ -1,8 +1,0 @@
-<h3>6.缓存设计与 key/value</h3>
-<p>问题：缓存是怎么设计的？缓存里面具体存了什么，key 和 value 分别是什么？</p>
-<p><b>总体设计</b>：按业务分 key，统一在 RedisConstants 定义，规范是「业务:实体:标识」；value 结构按数据性质选。</p>
-<p><b>对象类用 JSON 字符串</b>：cache:shop:{id}、cache:voucher:{id} 存序列化对象，TTL 30 分钟；登录态 login:token:{userId} 用 Hash 存用户信息和 token。</p>
-<p><b>集合关系类用 Set/ZSet</b>：seckill:order:{voucherId} 是 Set，存已下单用户做一人一单；blog:liked:{blogId} 和 feed:{userId} 是 ZSet，score 存时间戳，分别做点赞排行和 feed 时间线；follows:{userId} 是 Set 存关注列表，共同关注用 SINTER。</p>
-<p><b>状态与计数类用 String 和 BitMap</b>：seckill:stock:{voucherId} 存库存数字，Lua 里原子扣减；sign:{userId}{年月} 用 BitMap 存签到；icr:order:{日期} 做自增 ID。</p>
-<p><b>防护类用短 TTL</b>：查不到的商户写空字符串 2 分钟防穿透，配合 bloom:shop 布隆过滤器；lock:shop:{id} 是缓存重建的互斥锁。</p>
-<p><b>一句话总结</b>：对象用 JSON String、关系用 Set/ZSet、状态用短 TTL String、签到用 BitMap，key 统一命名、TTL 按热度分级。</p>
